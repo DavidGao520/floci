@@ -3,11 +3,15 @@ package io.floci.aws.services.amplifygen3;
 import io.floci.aws.core.common.RequestScopes;
 import io.floci.aws.services.amplify.AmplifySiteFiles;
 import io.floci.aws.services.amplify.SiteFileResponse;
+import io.floci.aws.services.amplifygen3.Gen3AccessLogs.Visited;
 import io.floci.aws.services.amplifygen3.Gen3Site.Answer;
 import io.floci.aws.services.amplifygen3.Gen3Site.Chosen;
 import io.floci.aws.services.amplifygen3.Gen3SiteFilter.Visit;
+import io.floci.aws.services.amplifygen3.model.Gen3Deployment;
 import io.quarkus.vertx.http.runtime.CurrentVertxRequest;
 import io.smallrye.common.annotation.RunOnVirtualThread;
+import io.vertx.core.http.HttpServerRequest;
+import io.vertx.core.http.HttpVersion;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.DELETE;
@@ -25,7 +29,10 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.NewCookie;
 import jakarta.ws.rs.core.Response;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
+import java.util.UUID;
 
 /** Serves the sites of Gen 3 deployments to the visitors {@link Gen3SiteFilter} routes here. */
 @Path(Gen3SiteFilter.SITE_PATH)
@@ -38,12 +45,15 @@ public class Gen3SiteController {
 
     private final Gen3Site site;
     private final AmplifySiteFiles files;
+    private final Gen3AccessLogs accessLogs;
     private final CurrentVertxRequest currentVertxRequest;
 
     @Inject
-    public Gen3SiteController(Gen3Site site, AmplifySiteFiles files, CurrentVertxRequest currentVertxRequest) {
+    public Gen3SiteController(Gen3Site site, AmplifySiteFiles files, Gen3AccessLogs accessLogs,
+                              CurrentVertxRequest currentVertxRequest) {
         this.site = site;
         this.files = files;
+        this.accessLogs = accessLogs;
         this.currentVertxRequest = currentVertxRequest;
     }
 
@@ -93,9 +103,27 @@ public class Gen3SiteController {
             Cookie cookie = headers.getCookies().get(COOKIE);
             Optional<Chosen> chosen = site.choose(visit.hosted(), isPage(headers),
                     cookie == null ? null : cookie.getValue());
-            return chosen.map(found -> respond(found, method, visit.rawPath(), headers))
-                    .orElseGet(() -> Response.status(404).build());
+            if (chosen.isEmpty()) {
+                return Response.status(404).build();
+            }
+            Response response = respond(chosen.get(), method, visit.rawPath(), headers);
+            Gen3Deployment served = chosen.get().deployment();
+            accessLogs.add(served.appName(), served.environmentName(), served.region(),
+                    visited(visit, headers, response));
+            return response;
         });
+    }
+
+    private Visited visited(Visit visit, HttpHeaders headers, Response response) {
+        HttpServerRequest request = currentVertxRequest.getCurrent().request();
+        String length = response.getHeaderString(HttpHeaders.CONTENT_LENGTH);
+        return new Visited(visit.at(), UUID.randomUUID().toString(), request.remoteAddress().hostAddress(),
+                headers.getHeaderString(HttpHeaders.USER_AGENT), request.method().name(), visit.rawPath(),
+                visit.rawQuery(), visit.host(), request.version() == HttpVersion.HTTP_2 ? "HTTP/2.0" : "HTTP/1.1",
+                headers.getHeaderString("Referer"), Math.max(0, headers.getLength()), response.getStatus(),
+                response.getEntity() == null || length == null ? 0 : Long.parseLong(length),
+                response.getHeaderString(HttpHeaders.CONTENT_TYPE),
+                Duration.between(visit.at(), Instant.now()).toMillis());
     }
 
     /** Whether the browser loads a page. One that does not say so asks for HTML. */
